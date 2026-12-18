@@ -43,6 +43,7 @@ Main topics:
 | input | `/ekf_localization/initial_pose` | `geometry_msgs/PoseStamped` |
 | input (optional, configured) | `pose_measurement_topic` | `geometry_msgs/PoseWithCovarianceStamped` |
 | input (optional, configured) | `twist_measurement_topic` | `geometry_msgs/TwistWithCovarianceStamped` |
+| input (optional, named, any number) | `pose_measurement_inputs.<name>.topic` / `twist_measurement_inputs.<name>.topic` | see [multi-sensor inputs](docs/multi_sensor_inputs.md) |
 | input | `/gnss_pose` | `geometry_msgs/PoseStamped` |
 | input | `/sensing/imu/imu_data` | `sensor_msgs/Imu` |
 | input | `/wheel_speed` (optional) | `geometry_msgs/TwistWithCovarianceStamped` |
@@ -75,7 +76,9 @@ and supports delayed replay and six-dimensional NIS gating.
 The [linear Twist input](docs/twist_measurements.md) adds correlated 3D velocity
 observations with sensor-origin transport and replay. Pose freshness is monitored
 independently of IMU arrival.
-Twist axes can be selected for forward-speed-only inputs. See
+Twist axes can be selected for forward-speed-only inputs. Any number of
+[named pose/Twist inputs](docs/multi_sensor_inputs.md) can be fused, each with its
+own NIS gate and covariance scale. See
 [initialization and reset](docs/initialization_reset.md) for full correlated
 initial covariance and the reset service.
 
@@ -169,6 +172,9 @@ ros2 run kalman_filter_localization ekf_localization_node \
 The default `odom_input_mode: "relative"` preserves the historical kf_ws behavior. Set it to
 `"absolute"` for robot_localization output; the position covariance in `Odometry.pose.covariance`
 is then used when it is finite and positive-definite, with `var_odom_xyz` as the fallback.
+Set `odom_fuse_orientation: true` to fuse the full 6DoF odometry pose and
+`odom_fuse_linear_velocity: true` to fuse `Odometry.twist`; see
+[multi-sensor inputs](docs/multi_sensor_inputs.md).
 The covariance-bearing initial pose topic uses its x/y/z and roll/pitch/yaw diagonal variances,
 falling back to the configured initial variances when a field is unknown.
 

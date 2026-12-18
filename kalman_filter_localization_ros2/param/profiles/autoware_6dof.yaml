@@ -12,7 +12,7 @@ ekf_localization:
     pose_measurement_timeout_sec: 1.0
     max_pose_nis: 16.812
     twist_measurement_topic: measured_twist_with_covariance
-    twist_linear_axes: [x, y, z]
+    twist_linear_axes: ["x", "y", "z"]
     max_twist_nis: 11.345
     output_publish_mode: imu
     output_stamp_source: imu
