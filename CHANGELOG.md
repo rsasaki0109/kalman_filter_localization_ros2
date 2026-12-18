@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Any number of named, independently configured pose and linear-Twist inputs
+  (`pose_measurement_input_names` / `twist_measurement_input_names`), each with
+  its own topic, NIS gate, covariance scale, Twist axes and measurement-quality
+  source. Same-timestamp observations from different sensors are no longer
+  replay duplicates.
+- Optional orientation (`odom_fuse_orientation`, absolute mode) and linear
+  velocity (`odom_fuse_linear_velocity`) fusion for the `nav_msgs/Odometry`
+  input. Defaults preserve the previous position-only behavior.
+- Fix: `param/ekf.yaml` and `profiles/autoware_6dof.yaml` failed to load
+  (`Sequence should be of same type`) because rcl parses an unquoted `y` in
+  `twist_linear_axes: [x, y, z]` as a boolean. Axis names are now quoted and a
+  test checks every shipped parameter file.
+
 ## 0.3.0 — 2026-10-24
 
 Release target: ROS 2 Jazzy, from the `devel` branch. All three packages

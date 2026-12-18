@@ -43,6 +43,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cinttypes>
 #include <chrono>
 #include <cmath>
@@ -50,6 +51,7 @@
 #include <deque>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <queue>
 #include <stdexcept>
@@ -181,6 +183,53 @@ Eigen::Matrix3d odometryPositionCovariance(
   return covariance;
 }
 
+// Full 6x6 odometry pose covariance (row-major, ROS order). Falls back to the
+// configured diagonal when the reported matrix is unknown or not positive
+// definite, matching the position-only absolute path's fallback semantics.
+std::array<double, 36> odometryPoseCovariance(
+  const std::array<double, 36> & pose_covariance,
+  const Eigen::Vector3d & fallback_position_variance,
+  const double fallback_rotation_variance)
+{
+  using Matrix6 = Eigen::Matrix<double, 6, 6, Eigen::RowMajor>;
+  Matrix6 covariance = Eigen::Map<const Matrix6>(pose_covariance.data());
+  covariance = (0.5 * (covariance + covariance.transpose())).eval();
+  if (!covariance.allFinite() || (covariance.diagonal().array() <= 0.0).any() ||
+    covariance.llt().info() != Eigen::Success)
+  {
+    covariance.setZero();
+    covariance.diagonal() << fallback_position_variance,
+      Eigen::Vector3d::Constant(fallback_rotation_variance);
+  }
+  std::array<double, 36> result{};
+  Eigen::Map<Matrix6>(result.data()) = covariance;
+  return result;
+}
+
+// Odometry twist covariance with a diagonal fallback for the linear block only.
+// Angular entries are kept as reported: they are needed solely for rigid-body
+// origin transport and are validated by the Twist path itself.
+std::array<double, 36> odometryTwistCovariance(
+  const std::array<double, 36> & twist_covariance,
+  const double fallback_linear_variance)
+{
+  using Matrix6 = Eigen::Matrix<double, 6, 6, Eigen::RowMajor>;
+  Matrix6 covariance = Eigen::Map<const Matrix6>(twist_covariance.data());
+  covariance = (0.5 * (covariance + covariance.transpose())).eval();
+  const Eigen::Matrix3d linear = covariance.topLeftCorner<3, 3>();
+  if (!linear.allFinite() || (linear.diagonal().array() <= 0.0).any() ||
+    linear.llt().info() != Eigen::Success)
+  {
+    covariance.topLeftCorner<3, 3>() =
+      Eigen::Matrix3d::Identity() * fallback_linear_variance;
+    covariance.topRightCorner<3, 3>().setZero();
+    covariance.bottomLeftCorner<3, 3>().setZero();
+  }
+  std::array<double, 36> result{};
+  Eigen::Map<Matrix6>(result.data()) = covariance;
+  return result;
+}
+
 double positiveCovarianceOrFallback(const double value, const double fallback)
 {
   return std::isfinite(value) && value > 0.0 ? value : fallback;
@@ -272,6 +321,10 @@ const char * measurementSourceText(const int source)
       return "pose_6d";
     case 9:
       return "twist_linear";
+    case 10:
+      return "odometry_pose_6d";
+    case 11:
+      return "odometry_twist_linear";
     default:
       return "unknown";
   }
@@ -337,6 +390,30 @@ const char * replayStatusText(const core::EskfReplay::Status status)
 
 struct EkfLocalizationComponent::Impl
 {
+  // Independently configured 6DoF pose / linear Twist measurement streams.
+  // The legacy single-topic parameters populate the first entry; named
+  // inputs and odometry-derived streams are appended with distinct source IDs.
+  struct PoseInputConfig
+  {
+    std::string name;
+    std::string topic;
+    double max_nis{0.0};
+    double covariance_scale{1.0};
+    std::uint8_t source_id{8U};
+    bool tracks_freshness{true};
+    // Absolute odometry contract: the pose is already expressed in
+    // reference_frame_id, whatever its header frame says.
+    bool assume_reference_frame{false};
+  };
+  struct TwistInputConfig
+  {
+    std::string name;
+    std::string topic;
+    std::array<bool, 3> axes{{true, true, true}};
+    double max_nis{0.0};
+    double covariance_scale{1.0};
+    std::uint8_t source_id{9U};
+  };
   struct BufferedInput
   {
     std::int64_t stamp_nanoseconds{0};
@@ -478,7 +555,7 @@ struct EkfLocalizationComponent::Impl
     message.header.frame_id = reference_frame_id_;
     message.sequence = ++replay_timing_sequence_;
     message.source_id = source;
-    message.source = measurementSourceText(static_cast<int>(source));
+    message.source = sourceText(static_cast<int>(source));
     message.status = static_cast<std::uint8_t>(status);
     message.status_text = replayStatusText(status);
     message.sensor_time = trace.sensor_time;
@@ -499,7 +576,7 @@ struct EkfLocalizationComponent::Impl
     const double latest_imu_time = has_latest_imu_stamp_ ?
       latest_imu_stamp_.seconds() : std::numeric_limits<double>::quiet_NaN();
     const auto covariance = ekf_.getCovariance();
-    const bool pose_input_enabled = !pose_measurement_topic_.empty();
+    const bool pose_input_enabled = poseFreshnessInputEnabled();
     const double pose_age = has_accepted_pose_measurement_ ?
       node_.now().seconds() - latest_pose_measurement_time_ :
       std::numeric_limits<double>::quiet_NaN();
@@ -662,7 +739,7 @@ struct EkfLocalizationComponent::Impl
       message.health_text = "ok";
       message.mode_text = "open_sky";
       message.summary = pose_input_enabled ? "pose_imu_fusion" :
-        (!twist_measurement_topic_.empty() ? "twist_imu_fusion" : "gnss_imu_fusion");
+        (!twist_inputs_.empty() ? "twist_imu_fusion" : "gnss_imu_fusion");
     }
     // Pose freshness overrides a stationary/OK mode but cannot downgrade an
     // existing sensor/numerical FAULT or conceal the initialization phase.
@@ -927,28 +1004,10 @@ struct EkfLocalizationComponent::Impl
     }
     node_.declare_parameter("twist_measurement_topic", std::string());
     node_.get_parameter("twist_measurement_topic", twist_measurement_topic_);
-    node_.declare_parameter("twist_linear_axes", std::vector<std::string>{"x", "y", "z"});
-    std::vector<std::string> axes;
-    node_.get_parameter("twist_linear_axes", axes);
-    twist_observed_axes_.fill(false);
-    for (const auto & axis : axes) {
-      const int index = axis == "x" ? 0 : (axis == "y" ? 1 : (axis == "z" ? 2 : -1));
-      if (index < 0 || twist_observed_axes_[index]) {
-        throw std::invalid_argument("twist_linear_axes requires unique x/y/z names");
-      }
-      twist_observed_axes_[index] = true;
-    }
-    if (axes.empty()) {throw std::invalid_argument("twist_linear_axes must not be empty");}
-    node_.declare_parameter("max_twist_nis", 0.0);
-    node_.get_parameter("max_twist_nis", max_twist_nis_);
-    if (!std::isfinite(max_twist_nis_) || max_twist_nis_ < 0.0) {
-      throw std::invalid_argument("max_twist_nis must be finite and nonnegative");
-    }
-    node_.declare_parameter("max_pose_nis", 0.0);
-    node_.get_parameter("max_pose_nis", max_pose_nis_);
-    if (!std::isfinite(max_pose_nis_) || max_pose_nis_ < 0.0) {
-      throw std::invalid_argument("max_pose_nis must be finite and nonnegative");
-    }
+    twist_observed_axes_ = declareLinearAxes("twist_linear_axes");
+    max_twist_nis_ = declareNonnegative("max_twist_nis", 0.0);
+    max_pose_nis_ = declareNonnegative("max_pose_nis", 0.0);
+    declareMeasurementInputs();
     node_.declare_parameter("imu_topic", node_.get_name() + std::string("/imu"));
     node_.get_parameter("imu_topic", imu_topic_);
     node_.declare_parameter("odom_topic", node_.get_name() + std::string("/odom"));
@@ -1454,6 +1513,7 @@ struct EkfLocalizationComponent::Impl
         odom_input_mode_.c_str());
       odom_input_mode_ = "relative";
     }
+    declareOdometryFusion();
     if (enable_sensor_fault_isolation_) {
       core::SensorFaultMonitor::Config sensor_fault_config;
       sensor_fault_config.trip_count = sensor_fault_trip_count_ > 0 ?
@@ -2396,6 +2456,17 @@ struct EkfLocalizationComponent::Impl
           updateWheelSpeedScaleFactor(
             std::fabs(msg->twist.twist.linear.x), sensor_time);
         }
+        if (odom_input_mode_ == "absolute" && odom_fuse_orientation_) {
+          geometry_msgs::msg::PoseWithCovarianceStamped pose_message;
+          pose_message.header = msg->header;
+          pose_message.pose.pose = msg->pose.pose;
+          pose_message.pose.covariance =
+            odometryPoseCovariance(msg->pose.covariance, var_odom_, var_odom_rpy_);
+          handlePoseMeasurement(pose_message, odom_pose_input_);
+          fuseOdometryTwist(*msg);
+          recordSensorOutcome(core::SensorFaultMonitor::Sensor::kOdom, true, sensor_time);
+          return;
+        }
         if (odom_input_mode_ == "absolute") {
           geometry_msgs::msg::PoseStamped pose;
           pose.header = msg->header;
@@ -2414,12 +2485,14 @@ struct EkfLocalizationComponent::Impl
           } else {
             measurementUpdate(pose, covariance, false, Eigen::Vector3d::Zero());
           }
+          fuseOdometryTwist(*msg);
           recordSensorOutcome(core::SensorFaultMonitor::Sensor::kOdom, true, sensor_time);
           return;
         }
         Eigen::Affine3d affine;
         tf2::fromMsg(msg->pose.pose, affine);
         const Eigen::Matrix4d odom_mat = affine.matrix();
+        fuseOdometryTwist(*msg);
         if (!has_previous_odom_) {
           current_pose_odom_ = current_pose_;
           previous_odom_mat_ = odom_mat;
@@ -2700,23 +2773,31 @@ struct EkfLocalizationComponent::Impl
     imu_qos.keep_last(input_qos_depth_);
     sub_imu_ =
       node_.create_subscription<sensor_msgs::msg::Imu>(imu_topic_, imu_qos, imu_callback);
-    if (!pose_measurement_topic_.empty()) {
-      sub_pose_measurement_ =
+    // pose_inputs_/twist_inputs_ are fixed after parameter loading, so the
+    // index captured by each callback stays valid for the node's lifetime.
+    for (std::size_t index = 0; index < pose_inputs_.size(); ++index) {
+      sub_pose_measurements_.push_back(
         node_.create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
-        pose_measurement_topic_, rclcpp::QoS(input_qos_depth_),
-        [this](const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg) {
-          ++received_pose_measurement_count_;
-          enqueueInput(msg->header.stamp, 30, [this, msg]() {handlePoseMeasurement(*msg);});
-        });
+          pose_inputs_[index].topic, rclcpp::QoS(input_qos_depth_),
+          [this, index](const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg) {
+            ++received_pose_measurement_count_;
+            enqueueInput(
+              msg->header.stamp, 30, [this, msg, index]() {
+                handlePoseMeasurement(*msg, pose_inputs_[index]);
+              });
+          }));
     }
-    if (!twist_measurement_topic_.empty()) {
-      sub_twist_measurement_ =
+    for (std::size_t index = 0; index < twist_inputs_.size(); ++index) {
+      sub_twist_measurements_.push_back(
         node_.create_subscription<geometry_msgs::msg::TwistWithCovarianceStamped>(
-        twist_measurement_topic_, rclcpp::QoS(input_qos_depth_),
-        [this](const geometry_msgs::msg::TwistWithCovarianceStamped::SharedPtr msg) {
-          ++received_twist_measurement_count_;
-          enqueueInput(msg->header.stamp, 40, [this, msg]() {handleTwistMeasurement(*msg);});
-        });
+          twist_inputs_[index].topic, rclcpp::QoS(input_qos_depth_),
+          [this, index](const geometry_msgs::msg::TwistWithCovarianceStamped::SharedPtr msg) {
+            ++received_twist_measurement_count_;
+            enqueueInput(
+              msg->header.stamp, 40, [this, msg, index]() {
+                handleTwistMeasurement(*msg, twist_inputs_[index]);
+              });
+          }));
     }
     sub_odom_ =
       node_.create_subscription<nav_msgs::msg::Odometry>(
@@ -2805,7 +2886,7 @@ struct EkfLocalizationComponent::Impl
         std::chrono::duration_cast<std::chrono::nanoseconds>(period),
         [this]() {broadcastPose();});
     }
-    if (!pose_measurement_topic_.empty()) {
+    if (poseFreshnessInputEnabled()) {
       pose_status_timer_ = node_.create_wall_timer(
         std::chrono::milliseconds(100), [this]() {publishEstimatorStatus();});
     }
@@ -3760,7 +3841,7 @@ struct EkfLocalizationComponent::Impl
       typed_message.header.frame_id = reference_frame_id_;
       typed_message.sequence = ++measurement_quality_sequence_;
       typed_message.source_id = static_cast<std::uint8_t>(std::max(0, source));
-      typed_message.source = measurementSourceText(source);
+      typed_message.source = sourceText(source);
       typed_message.accepted = accepted;
       typed_message.reject_reason = static_cast<std::uint8_t>(reason);
       typed_message.reject_reason_text = measurementRejectReasonText(reason);
@@ -4795,6 +4876,205 @@ struct EkfLocalizationComponent::Impl
     RCLCPP_INFO(node_.get_logger(), "received initial pose");
   }
 
+  static std::array<bool, 3> parseLinearAxes(
+    const std::vector<std::string> & axes, const std::string & name)
+  {
+    std::array<bool, 3> observed{{false, false, false}};
+    for (const auto & axis : axes) {
+      const int index = axis == "x" ? 0 : (axis == "y" ? 1 : (axis == "z" ? 2 : -1));
+      if (index < 0 || observed[index]) {
+        throw std::invalid_argument(name + " requires unique x/y/z names");
+      }
+      observed[index] = true;
+    }
+    if (axes.empty()) {throw std::invalid_argument(name + " must not be empty");}
+    return observed;
+  }
+
+  std::array<bool, 3> declareLinearAxes(const std::string & name)
+  {
+    node_.declare_parameter(name, std::vector<std::string>{"x", "y", "z"});
+    std::vector<std::string> axes;
+    node_.get_parameter(name, axes);
+    return parseLinearAxes(axes, name);
+  }
+
+  double declareNonnegative(const std::string & name, const double default_value)
+  {
+    node_.declare_parameter(name, default_value);
+    double value = default_value;
+    node_.get_parameter(name, value);
+    if (!std::isfinite(value) || value < 0.0) {
+      throw std::invalid_argument(name + " must be finite and nonnegative");
+    }
+    return value;
+  }
+
+  double declarePositive(const std::string & name, const double default_value)
+  {
+    node_.declare_parameter(name, default_value);
+    double value = default_value;
+    node_.get_parameter(name, value);
+    if (!std::isfinite(value) || value <= 0.0) {
+      throw std::invalid_argument(name + " must be finite and positive");
+    }
+    return value;
+  }
+
+  std::vector<std::string> declareInputNames(const std::string & name)
+  {
+    node_.declare_parameter(name, std::vector<std::string>{});
+    std::vector<std::string> names;
+    node_.get_parameter(name, names);
+    if (names.size() > kMaxNamedMeasurementInputs) {
+      throw std::invalid_argument(
+              name + " supports at most " + std::to_string(kMaxNamedMeasurementInputs) +
+              " entries");
+    }
+    for (std::size_t index = 0; index < names.size(); ++index) {
+      const auto & input_name = names[index];
+      const bool valid = !input_name.empty() &&
+        std::all_of(
+        input_name.begin(), input_name.end(), [](const char character) {
+          return std::isalnum(static_cast<unsigned char>(character)) || character == '_';
+        });
+      if (!valid) {
+        throw std::invalid_argument(name + " entries must be nonempty [A-Za-z0-9_] names");
+      }
+      if (std::find(names.begin(), names.begin() + index, input_name) !=
+        names.begin() + index)
+      {
+        throw std::invalid_argument(name + " entries must be unique");
+      }
+    }
+    return names;
+  }
+
+  std::string declareInputTopic(const std::string & prefix)
+  {
+    node_.declare_parameter(prefix + "topic", std::string());
+    std::string topic;
+    node_.get_parameter(prefix + "topic", topic);
+    if (topic.empty()) {
+      throw std::invalid_argument(prefix + "topic must be a nonempty topic name");
+    }
+    return topic;
+  }
+
+  // Legacy single-topic inputs plus any number of named, independently
+  // configured inputs:
+  //   pose_measurement_input_names: [ndt, camera]
+  //   pose_measurement_inputs.ndt.topic / .max_nis / .covariance_scale
+  //   twist_measurement_input_names: [wheel]
+  //   twist_measurement_inputs.wheel.topic / .linear_axes / .max_nis / .covariance_scale
+  void declareMeasurementInputs()
+  {
+    if (!pose_measurement_topic_.empty()) {
+      PoseInputConfig input;
+      input.name = "pose_measurement";
+      input.topic = pose_measurement_topic_;
+      input.max_nis = max_pose_nis_;
+      input.source_id = 8U;
+      pose_inputs_.push_back(input);
+    }
+    if (!twist_measurement_topic_.empty()) {
+      TwistInputConfig input;
+      input.name = "twist_measurement";
+      input.topic = twist_measurement_topic_;
+      input.axes = twist_observed_axes_;
+      input.max_nis = max_twist_nis_;
+      input.source_id = 9U;
+      twist_inputs_.push_back(input);
+    }
+    const auto pose_names = declareInputNames("pose_measurement_input_names");
+    for (std::size_t index = 0; index < pose_names.size(); ++index) {
+      const std::string prefix = "pose_measurement_inputs." + pose_names[index] + ".";
+      PoseInputConfig input;
+      input.name = pose_names[index];
+      input.topic = declareInputTopic(prefix);
+      input.max_nis = declareNonnegative(prefix + "max_nis", 0.0);
+      input.covariance_scale = declarePositive(prefix + "covariance_scale", 1.0);
+      input.source_id = static_cast<std::uint8_t>(kNamedPoseSourceBase + index);
+      measurement_source_names_[input.source_id] = "pose_6d/" + input.name;
+      pose_inputs_.push_back(input);
+    }
+    const auto twist_names = declareInputNames("twist_measurement_input_names");
+    for (std::size_t index = 0; index < twist_names.size(); ++index) {
+      const std::string prefix = "twist_measurement_inputs." + twist_names[index] + ".";
+      TwistInputConfig input;
+      input.name = twist_names[index];
+      input.topic = declareInputTopic(prefix);
+      input.axes = declareLinearAxes(prefix + "linear_axes");
+      input.max_nis = declareNonnegative(prefix + "max_nis", 0.0);
+      input.covariance_scale = declarePositive(prefix + "covariance_scale", 1.0);
+      input.source_id = static_cast<std::uint8_t>(kNamedTwistSourceBase + index);
+      measurement_source_names_[input.source_id] = "twist_linear/" + input.name;
+      twist_inputs_.push_back(input);
+    }
+    // The same topic on two inputs would fuse every message twice.
+    std::vector<std::string> topics;
+    for (const auto & input : pose_inputs_) {topics.push_back(input.topic);}
+    for (const auto & input : twist_inputs_) {topics.push_back(input.topic);}
+    std::sort(topics.begin(), topics.end());
+    if (std::adjacent_find(topics.begin(), topics.end()) != topics.end()) {
+      throw std::invalid_argument("pose/twist measurement inputs must use distinct topics");
+    }
+  }
+
+  void declareOdometryFusion()
+  {
+    node_.declare_parameter("odom_fuse_orientation", false);
+    node_.get_parameter("odom_fuse_orientation", odom_fuse_orientation_);
+    node_.declare_parameter("odom_fuse_linear_velocity", false);
+    node_.get_parameter("odom_fuse_linear_velocity", odom_fuse_linear_velocity_);
+    var_odom_rpy_ = declarePositive("var_odom_rpy", 0.01);
+    var_odom_linear_velocity_ = declarePositive("var_odom_linear_velocity", 0.01);
+    if (odom_fuse_orientation_ && odom_input_mode_ != "absolute") {
+      throw std::invalid_argument("odom_fuse_orientation requires odom_input_mode: absolute");
+    }
+    odom_pose_input_.name = "odometry";
+    odom_pose_input_.topic = odom_topic_;
+    odom_pose_input_.max_nis = declareNonnegative("max_odom_pose_nis", 0.0);
+    odom_pose_input_.source_id = 10U;
+    odom_pose_input_.tracks_freshness = false;
+    odom_pose_input_.assume_reference_frame = true;
+    odom_twist_input_.name = "odometry";
+    odom_twist_input_.topic = odom_topic_;
+    odom_twist_input_.axes = declareLinearAxes("odom_twist_linear_axes");
+    odom_twist_input_.max_nis = declareNonnegative("max_odom_twist_nis", 0.0);
+    odom_twist_input_.source_id = 11U;
+  }
+
+  bool poseFreshnessInputEnabled() const
+  {
+    return std::any_of(
+      pose_inputs_.begin(), pose_inputs_.end(),
+      [](const PoseInputConfig & input) {return input.tracks_freshness;});
+  }
+
+  std::string sourceText(const int source) const
+  {
+    const auto found = measurement_source_names_.find(source);
+    return found != measurement_source_names_.end() ?
+           found->second : std::string(measurementSourceText(source));
+  }
+
+  // nav_msgs/Odometry twist is expressed in child_frame_id (ROS convention).
+  void fuseOdometryTwist(const nav_msgs::msg::Odometry & odometry)
+  {
+    if (!odom_fuse_linear_velocity_) {
+      return;
+    }
+    geometry_msgs::msg::TwistWithCovarianceStamped twist;
+    twist.header.stamp = odometry.header.stamp;
+    twist.header.frame_id =
+      odometry.child_frame_id.empty() ? robot_frame_id_ : odometry.child_frame_id;
+    twist.twist.twist = odometry.twist.twist;
+    twist.twist.covariance =
+      odometryTwistCovariance(odometry.twist.covariance, var_odom_linear_velocity_);
+    handleTwistMeasurement(twist, odom_twist_input_);
+  }
+
   void commitPoseFreshness(const bool succeeded)
   {
     if (succeeded && std::isfinite(pose_freshness_candidate_) &&
@@ -4807,7 +5087,9 @@ struct EkfLocalizationComponent::Impl
     pose_freshness_candidate_ = std::numeric_limits<double>::quiet_NaN();
   }
 
-  void handlePoseMeasurement(const geometry_msgs::msg::PoseWithCovarianceStamped & message)
+  void handlePoseMeasurement(
+    const geometry_msgs::msg::PoseWithCovarianceStamped & message,
+    const PoseInputConfig & input)
   {
     if (!initial_pose_received_) {
       return;
@@ -4820,13 +5102,15 @@ struct EkfLocalizationComponent::Impl
       message.pose.pose.orientation.y, message.pose.pose.orientation.z);
     Matrix6 covariance = Eigen::Map<const Eigen::Matrix<double, 6, 6, Eigen::RowMajor>>(
       message.pose.covariance.data());
-    const auto reject = [this, &message]() {
+    const auto reject = [this, &message, &input]() {
         const double unknown = std::numeric_limits<double>::quiet_NaN();
         publishMeasurementQuality(
-          message.header.stamp, 8, false, core::MeasurementRejectReason::kInvalidInput,
-          unknown, unknown, unknown);
+          message.header.stamp, input.source_id, false,
+          core::MeasurementRejectReason::kInvalidInput, unknown, unknown, unknown);
       };
-    if (message.header.frame_id.empty() || !position.allFinite() ||
+    const std::string & source_frame =
+      input.assume_reference_frame ? reference_frame_id_ : message.header.frame_id;
+    if (source_frame.empty() || !position.allFinite() ||
       !orientation.coeffs().allFinite() || !std::isfinite(orientation.norm()) ||
       !(orientation.norm() > 1.0e-12) ||
       !covariance.allFinite() || !covariance.isApprox(covariance.transpose(), 1.0e-12) ||
@@ -4838,13 +5122,14 @@ struct EkfLocalizationComponent::Impl
       return;
     }
     orientation.normalize();
-    if (message.header.frame_id != reference_frame_id_) {
+    covariance *= input.covariance_scale;
+    if (source_frame != reference_frame_id_) {
       try {
         const tf2::TimePoint time_point(
           std::chrono::seconds(message.header.stamp.sec) +
           std::chrono::nanoseconds(message.header.stamp.nanosec));
         const auto transform = tfbuffer_.lookupTransform(
-          reference_frame_id_, message.header.frame_id, time_point);
+          reference_frame_id_, source_frame, time_point);
         const Eigen::Isometry3d reference_from_source = tf2::transformToEigen(transform);
         position = reference_from_source * position;
         orientation = Eigen::Quaterniond(reference_from_source.linear()) * orientation;
@@ -4862,10 +5147,12 @@ struct EkfLocalizationComponent::Impl
     }
     const auto reported = std::make_shared<bool>(false);
     const auto update = [this, position, orientation, covariance, reported,
+        max_nis = input.max_nis, source = input.source_id,
+        tracks_freshness = input.tracks_freshness,
         stamp = message.header.stamp](core::EKFEstimator & estimator) {
         const auto diagnostics = estimator.observationUpdatePoseWithCovariance(
-          position, orientation, covariance, max_pose_nis_);
-        if (&estimator == &ekf_ && diagnostics.accepted) {
+          position, orientation, covariance, max_nis);
+        if (&estimator == &ekf_ && diagnostics.accepted && tracks_freshness) {
           const double time = stampToSec(stamp);
           pose_freshness_candidate_ = std::isfinite(pose_freshness_candidate_) ?
             std::max(time, pose_freshness_candidate_) : time;
@@ -4881,28 +5168,31 @@ struct EkfLocalizationComponent::Impl
             core::MeasurementRejectReason::kNumericalFailure :
             core::MeasurementRejectReason::kInvalidInput));
           publishMeasurementQuality(
-            stamp, 8, diagnostics.accepted, reason, diagnostics.innovation.head<3>().norm(),
-            diagnostics.nis, diagnostics.nis);
+            stamp, source, diagnostics.accepted, reason,
+            diagnostics.innovation.head<3>().norm(), diagnostics.nis, diagnostics.nis);
         }
         return diagnostics.status;
       };
     if (enable_measurement_replay_) {
-      (void)applyReplayMeasurement(message.header.stamp, 8U, update);
+      (void)applyReplayMeasurement(message.header.stamp, input.source_id, update);
     } else {
       commitPoseFreshness(update(ekf_) == core::EKFEstimator::ObservationUpdateStatus::kUpdated);
     }
   }
 
-  void handleTwistMeasurement(const geometry_msgs::msg::TwistWithCovarianceStamped & message)
+  void handleTwistMeasurement(
+    const geometry_msgs::msg::TwistWithCovarianceStamped & message,
+    const TwistInputConfig & input)
   {
     if (!initial_pose_received_) {
       return;
     }
-    const auto reject = [this, &message]() {
+    const std::array<bool, 3> & observed_axes = input.axes;
+    const auto reject = [this, &message, &input]() {
         const double unknown = std::numeric_limits<double>::quiet_NaN();
         publishMeasurementQuality(
-          message.header.stamp, 9, false, core::MeasurementRejectReason::kInvalidInput,
-          unknown, unknown, unknown);
+          message.header.stamp, input.source_id, false,
+          core::MeasurementRejectReason::kInvalidInput, unknown, unknown, unknown);
       };
     Eigen::Matrix<double, 6, 1> raw;
     raw << message.twist.twist.linear.x, message.twist.twist.linear.y,
@@ -4935,12 +5225,12 @@ struct EkfLocalizationComponent::Impl
     }
     std::vector<int> active;
     for (int axis = 0; axis < 3; ++axis) {
-      if (twist_observed_axes_[axis]) {active.push_back(axis);}
+      if (observed_axes[axis]) {active.push_back(axis);}
     }
     for (int angular = 0; angular < 3; ++angular) {
       bool needed = false;
       for (int linear = 0; linear < 3; ++linear) {
-        needed = needed || (twist_observed_axes_[linear] &&
+        needed = needed || (observed_axes[linear] &&
           std::abs(transport(linear, angular + 3)) > 1.0e-12);
       }
       if (needed) {active.push_back(angular + 3);}
@@ -4966,13 +5256,15 @@ struct EkfLocalizationComponent::Impl
       return;
     }
     const Eigen::Vector3d velocity = transport * sanitized;
-    const Eigen::Matrix3d covariance = transport * sanitized_covariance * transport.transpose();
+    const Eigen::Matrix3d covariance =
+      input.covariance_scale * (transport * sanitized_covariance * transport.transpose());
     const Eigen::Matrix3d source_from_body = body_from_source.linear().transpose();
     const auto reported = std::make_shared<bool>(false);
     const auto update = [this, velocity, covariance, source_from_body, reported,
+        observed_axes, max_nis = input.max_nis, source = input.source_id,
         stamp = message.header.stamp](core::EKFEstimator & estimator) {
         const auto diagnostics = estimator.observationUpdateSelectedBodyVelocity(
-          velocity, covariance, source_from_body, twist_observed_axes_, max_twist_nis_);
+          velocity, covariance, source_from_body, observed_axes, max_nis);
         if (&estimator == &ekf_ && !*reported) {
           *reported = true;
           const auto reason = diagnostics.accepted ? core::MeasurementRejectReason::kNone :
@@ -4982,13 +5274,13 @@ struct EkfLocalizationComponent::Impl
             core::MeasurementRejectReason::kNumericalFailure :
             core::MeasurementRejectReason::kInvalidInput));
           publishMeasurementQuality(
-            stamp, 9, diagnostics.accepted, reason, diagnostics.innovation_norm,
+            stamp, source, diagnostics.accepted, reason, diagnostics.innovation_norm,
             diagnostics.nis, diagnostics.nis);
         }
         return diagnostics.status;
       };
     if (enable_measurement_replay_) {
-      (void)applyReplayMeasurement(message.header.stamp, 9U, update);
+      (void)applyReplayMeasurement(message.header.stamp, input.source_id, update);
     } else {
       (void)update(ekf_);
     }
@@ -5171,6 +5463,18 @@ struct EkfLocalizationComponent::Impl
   double latest_pose_measurement_time_{std::numeric_limits<double>::quiet_NaN()};
   double pose_freshness_candidate_{std::numeric_limits<double>::quiet_NaN()};
   double max_pose_nis_{0.0};
+  static constexpr std::size_t kMaxNamedMeasurementInputs = 16U;
+  static constexpr int kNamedPoseSourceBase = 32;
+  static constexpr int kNamedTwistSourceBase = 48;
+  std::vector<PoseInputConfig> pose_inputs_;
+  std::vector<TwistInputConfig> twist_inputs_;
+  PoseInputConfig odom_pose_input_;
+  TwistInputConfig odom_twist_input_;
+  bool odom_fuse_orientation_{false};
+  bool odom_fuse_linear_velocity_{false};
+  double var_odom_rpy_{0.01};
+  double var_odom_linear_velocity_{0.01};
+  std::map<int, std::string> measurement_source_names_;
   std::string imu_topic_;
   std::string odom_topic_;
   std::string odom_input_mode_;
@@ -5446,10 +5750,10 @@ struct EkfLocalizationComponent::Impl
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr sub_odom_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr sub_gnss_pose_;
-  rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr
-    sub_pose_measurement_;
-  rclcpp::Subscription<geometry_msgs::msg::TwistWithCovarianceStamped>::SharedPtr
-    sub_twist_measurement_;
+  std::vector<rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr>
+  sub_pose_measurements_;
+  std::vector<rclcpp::Subscription<geometry_msgs::msg::TwistWithCovarianceStamped>::SharedPtr>
+  sub_twist_measurements_;
   rclcpp::Subscription<sensor_msgs::msg::NavSatFix>::SharedPtr sub_gnss_navsatfix_;
   rclcpp::Subscription<geometry_msgs::msg::TwistWithCovarianceStamped>::SharedPtr
     sub_gnss_doppler_velocity_;

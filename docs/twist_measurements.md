@@ -14,7 +14,7 @@ ekf_localization:
   ros__parameters:
     robot_frame_id: base_link
     twist_measurement_topic: measured_twist_with_covariance
-    twist_linear_axes: [x, y, z]
+    twist_linear_axes: ["x", "y", "z"]
     max_twist_nis: 11.345
     enable_measurement_replay: true
     measurement_history_duration_sec: 2.0
@@ -28,7 +28,7 @@ disables gating. The example is the approximate chi-square 99% threshold with
 |---|---|---|
 | `[x]` | 1 | 6.635 |
 | `[x, z]` | 2 | 9.210 |
-| `[x, y, z]` (default) | 3 | 11.345 |
+| `["x", "y", "z"]` (default) | 3 | 11.345 |
 
 Empty lists, duplicate names and names outside `x/y/z` reject startup. The
 [pose + Twist development profile](../kalman_filter_localization_ros2/param/profiles/autoware_6dof.yaml)

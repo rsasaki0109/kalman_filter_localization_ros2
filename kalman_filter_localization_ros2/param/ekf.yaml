@@ -9,8 +9,15 @@ ekf_localization:
       pose_measurement_timeout_sec: 1.0
       max_pose_nis: 0.0  # 0 disables the joint 6-dimensional NIS gate
       twist_measurement_topic: ""
-      twist_linear_axes: [x, y, z]  # observed SOURCE-frame axes only
+      twist_linear_axes: ["x", "y", "z"]  # observed SOURCE-frame axes only
       max_twist_nis: 0.0  # body linear velocity (3-dimensional gate)
+      # Additional independently configured inputs (docs/multi_sensor_inputs.md):
+      # pose_measurement_input_names: [ndt, camera]
+      # pose_measurement_inputs:
+      #   ndt: {topic: /ndt_pose, max_nis: 16.812, covariance_scale: 1.0}
+      # twist_measurement_input_names: [wheel]
+      # twist_measurement_inputs:
+      #   wheel: {topic: /wheel_twist, linear_axes: [x], max_nis: 6.635}
       gnss_pose_topic: "gnss_pose"
       gnss_input_type: "pose"  # "pose" or "navsatfix"
       gnss_navsatfix_topic: "/gnss/fix"
@@ -42,6 +49,8 @@ ekf_localization:
       imu_topic: "imu"
       odom_topic: "odom"
       odom_input_mode: "relative"  # "relative" or absolute robot_localization odometry
+      odom_fuse_orientation: false  # absolute mode: joint 6DoF pose update
+      odom_fuse_linear_velocity: false  # fuse Odometry.twist (child_frame_id axes)
       initial_pose_covariance_topic: ""  # geometry_msgs/PoseWithCovarianceStamped, optional
       input_reorder_window_sec: 0.0
       pub_period: 10

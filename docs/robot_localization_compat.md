@@ -25,6 +25,11 @@ In absolute mode, the x/y/z block of `Odometry.pose.covariance` is used when it
 is finite and positive-definite. `var_odom_xyz` is the fallback for missing,
 zero, or invalid covariance.
 
+Absolute mode fuses position only by default. Enable `odom_fuse_orientation`
+to fuse the full 6DoF pose with its 6×6 covariance, and
+`odom_fuse_linear_velocity` to fuse the body-frame linear twist. See
+[multi-sensor inputs](multi_sensor_inputs.md).
+
 By default, the covariance-bearing initial pose uses the diagonal entries for x/y/z and
 roll/pitch/yaw. Non-positive or non-finite entries fall back independently to
 `initial_position_variance_*` and `initial_attitude_variance_*`. The existing
